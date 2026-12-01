@@ -201,10 +201,12 @@ public sealed class DesktopChecklistTests : IDisposable
         public ITaskAppDataStore Store { get; set; } = null!;
         public int BatchReads { get; private set; }
         public int SingleReads { get; private set; }
+        public int RewardSaves { get; private set; }
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
             if (method!.Name == nameof(Store.GetActivityDurationsSinceAsync)) BatchReads++;
             if (method.Name == nameof(Store.GetActivityDurationForTaskSinceAsync)) SingleReads++;
+            if (method.Name == nameof(Store.SaveRewardsAsync)) RewardSaves++;
             return method.Invoke(Store, args);
         }
     }
@@ -279,6 +281,39 @@ public sealed class DesktopChecklistTests : IDisposable
         vm.ApplyItemEdit(todo, () => todo.SetHidden(true));
         Assert.Empty(vm.Todos);
         Assert.Equal(1, changes);
+    }
+
+    [Fact]
+    public async Task TodoEditSkipsRewardsAndFullFlushKeepsUnchangedFilesAndPreviousBackup()
+    {
+        var (_, store, users) = CreateDesktop();
+        var counted = DispatchProxy.Create<ITaskAppDataStore, CountingStore>();
+        var calls = (CountingStore)(object)counted;
+        calls.Store = store;
+        var vm = new MainWindowViewModel(counted, users);
+        await vm.LoadDataAsync();
+        vm.NewTodoTitle = "First";
+        vm.AddTodo();
+        await vm.SaveDataAsync();
+        var unchanged = new[] { "user.json", "tags.json", "rewards.json" }
+            .Select(name => Path.Combine(store.DataDirectory, name))
+            .ToDictionary(path => path, File.GetLastWriteTimeUtc);
+        var todo = Assert.Single(vm.Todos);
+        todo.UpdateTitle("Second");
+        await vm.SaveItemEditsAsync(todo);
+        Assert.Equal(1, calls.RewardSaves); // Only the initial full save.
+        await vm.SaveDataAsync();
+        foreach (var (path, timestamp) in unchanged)
+            Assert.Equal(timestamp, File.GetLastWriteTimeUtc(path));
+        var taskPath = Path.Combine(store.DataDirectory, "tasks.json");
+        Assert.Contains("Second", await File.ReadAllTextAsync(taskPath));
+        Assert.Contains("First", await File.ReadAllTextAsync(taskPath + ".bak"));
+
+        // The close/profile-switch flush also covers nested edits with no parent notification.
+        todo.Checklist.Add(new ChecklistItem("Nested"));
+        await vm.SaveDataAsync();
+        var restored = Assert.IsType<TodoTask>(Assert.Single(await store.LoadTasksAsync()));
+        Assert.Equal("Nested", Assert.Single(restored.Checklist).Text);
     }
 
     public void Dispose()

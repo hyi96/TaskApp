@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Data.Sqlite;
 using TaskApp.Data;
@@ -28,6 +32,9 @@ public class StorageService : ILocalTaskAppDataStore
     public long ActivityHistoryVersion { get; private set; }
 
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+    private sealed record FileState(long Length, DateTime LastWriteUtc, byte[]? Digest);
+    private readonly ConcurrentDictionary<string, FileState> _persisted = new();
+    private readonly SemaphoreSlim _fileWriteGate = new(1);
 
     private const string BackupExtension = ".bak";
     private const string TempExtension = ".tmp";
@@ -40,53 +47,80 @@ public class StorageService : ILocalTaskAppDataStore
         return string.IsNullOrWhiteSpace(json) || json[0] == '\0';
     }
 
-    /// <summary>
-    /// Writes text to a file atomically with backup rotation.
-    /// Flow: current → .bak, then write .tmp → rename to current.
-    /// If the system crashes mid-write, .bak holds the last known-good state.
-    /// </summary>
-    private static async Task WriteFileAtomicAsync(string filePath, string content)
+    private static byte[] Digest(string content) => SHA256.HashData(MemoryMarshal.AsBytes(content.AsSpan()));
+
+    private void RememberFile(string path, byte[] digest)
     {
-        var backupPath = filePath + BackupExtension;
-        var tempPath = filePath + TempExtension;
-
-        if (File.Exists(filePath))
-        {
-            File.Copy(filePath, backupPath, overwrite: true);
-        }
-
-        await File.WriteAllTextAsync(tempPath, content);
-        File.Move(tempPath, filePath, overwrite: true);
+        var file = new FileInfo(path);
+        _persisted[path] = new(file.Length, file.LastWriteTimeUtc, digest);
     }
 
-    private static void WriteFileAtomic(string filePath, string content)
+    private bool IsPersisted(string path, byte[] digest)
     {
-        var backupPath = filePath + BackupExtension;
-        var tempPath = filePath + TempExtension;
-
-        if (File.Exists(filePath))
+        var file = new FileInfo(path);
+        if (_persisted.TryGetValue(path, out var state) && file.Exists &&
+            state.Length == file.Length && state.LastWriteUtc == file.LastWriteTimeUtc &&
+            digest.AsSpan().SequenceEqual(state.Digest))
         {
-            File.Copy(filePath, backupPath, overwrite: true);
+            // Establish the first recovery point, but never rotate a previous version on a no-op save.
+            if (!File.Exists(path + BackupExtension)) File.Copy(path, path + BackupExtension);
+            return true;
         }
+        return false;
+    }
 
-        File.WriteAllText(tempPath, content);
-        File.Move(tempPath, filePath, overwrite: true);
+    private async Task WriteFileAtomicAsync(string filePath, string content)
+    {
+        var digest = Digest(content);
+        await _fileWriteGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (IsPersisted(filePath, digest)) return;
+            await File.WriteAllTextAsync(filePath + TempExtension, content).ConfigureAwait(false);
+            CommitTempFile(filePath, digest);
+        }
+        finally { _fileWriteGate.Release(); }
+    }
+
+    private void CommitTempFile(string filePath, byte[] digest)
+    {
+        // A null digest marks a primary that failed validation on load. Keep its good backup.
+        if (File.Exists(filePath) && !(_persisted.TryGetValue(filePath, out var state) && state.Digest == null))
+            File.Copy(filePath, filePath + BackupExtension, overwrite: true);
+        File.Move(filePath + TempExtension, filePath, overwrite: true);
+        RememberFile(filePath, digest);
+    }
+
+    private void WriteFileAtomic(string filePath, string content)
+    {
+        var digest = Digest(content);
+        _fileWriteGate.Wait();
+        try
+        {
+            if (IsPersisted(filePath, digest)) return;
+            File.WriteAllText(filePath + TempExtension, content);
+            CommitTempFile(filePath, digest);
+        }
+        finally { _fileWriteGate.Release(); }
     }
 
     /// <summary>
     /// Reads a JSON file, falling back to the .bak copy if the primary is missing or corrupted.
     /// Returns null if neither file yields valid content.
     /// </summary>
-    private static async Task<string?> ReadFileWithBackupFallbackAsync(string filePath)
+    private async Task<string?> ReadFileWithBackupFallbackAsync(string filePath)
     {
         // Try primary file
-        if (File.Exists(filePath))
+        var file = new FileInfo(filePath);
+        if (file.Exists)
         {
             var json = await File.ReadAllTextAsync(filePath);
             if (!IsCorruptedFile(json))
             {
+                _persisted[filePath] = new(file.Length, file.LastWriteTimeUtc, Digest(json));
                 return json;
             }
+            _persisted[filePath] = new(file.Length, file.LastWriteTimeUtc, null);
         }
 
         // Try backup
@@ -123,6 +157,7 @@ public class StorageService : ILocalTaskAppDataStore
     {
         UpdateDataDirectory();
         _initializedLogsDbPath = null;
+        _persisted.Clear();
         ActivityHistoryVersion++;
     }
 

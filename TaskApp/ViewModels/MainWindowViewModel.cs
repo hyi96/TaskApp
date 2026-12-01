@@ -41,6 +41,13 @@ public class MainWindowViewModel : ViewModelBase
     private readonly ITaskAppDataStore _storageService;
     private readonly ILocalUserCatalog _userService;
     private readonly SemaphoreSlim _saveGate = new(1);
+    [Flags]
+    private enum SaveSection { Metadata = 1, Tasks = 2, Rewards = 4, All = 7 }
+    private int _dirtySections;
+    private int _queuedSections;
+
+    private void MarkItemChanged(DomainEntity item) =>
+        Interlocked.Or(ref _dirtySections, (int)(item is Reward ? SaveSection.Rewards : SaveSection.Tasks));
     private readonly Dictionary<Guid, (DateOnly Start, long Version, TimeSpan Duration)> _dailyTotals = new();
 
     private UserProfile _user = new();
@@ -323,7 +330,7 @@ public class MainWindowViewModel : ViewModelBase
         if (!enabled)
             ProtectAllStreaks();
 
-        await SaveDataAsync();
+        await SaveEditsAsync();
     }
 
     public MainWindowViewModel(ITaskAppDataStore storageService, ILocalUserCatalog userService)
@@ -348,6 +355,7 @@ public class MainWindowViewModel : ViewModelBase
 
         habit.PropertyChanged += OnItemPropertyChanged;
         _allHabits.Add(habit);
+        MarkItemChanged(habit);
         RefreshColumns(Column.Habits);
 
         NewHabitTitle = string.Empty;
@@ -361,6 +369,7 @@ public class MainWindowViewModel : ViewModelBase
 
         daily.PropertyChanged += OnItemPropertyChanged;
         _allDailies.Add(daily);
+        MarkItemChanged(daily);
         RefreshColumns(Column.Dailies);
 
         NewDailyTitle = string.Empty;
@@ -374,6 +383,7 @@ public class MainWindowViewModel : ViewModelBase
 
         todo.PropertyChanged += OnItemPropertyChanged;
         _allTodos.Add(todo);
+        MarkItemChanged(todo);
         RefreshColumns(Column.Todos);
 
         NewTodoTitle = string.Empty;
@@ -385,6 +395,7 @@ public class MainWindowViewModel : ViewModelBase
         var reward = new Reward(NewRewardTitle);
         reward.PropertyChanged += OnItemPropertyChanged;
         _allRewards.Add(reward);
+        MarkItemChanged(reward);
         RefreshColumns(Column.Rewards);
         NewRewardTitle = string.Empty;
     }
@@ -393,6 +404,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         habit.PropertyChanged -= OnItemPropertyChanged;
         _allHabits.Remove(habit);
+        MarkItemChanged(habit);
         Habits.Remove(habit);
     }
     
@@ -400,6 +412,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         daily.PropertyChanged -= OnItemPropertyChanged;
         _allDailies.Remove(daily);
+        MarkItemChanged(daily);
         _dailyTotals.Remove(daily.Id);
         Dailies.Remove(daily);
     }
@@ -408,6 +421,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         todo.PropertyChanged -= OnItemPropertyChanged;
         _allTodos.Remove(todo);
+        MarkItemChanged(todo);
         Todos.Remove(todo);
     }
 
@@ -415,6 +429,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         reward.PropertyChanged -= OnItemPropertyChanged;
         _allRewards.Remove(reward);
+        MarkItemChanged(reward);
         Rewards.Remove(reward);
     }
 
@@ -508,6 +523,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         using var batch = DeferColumnRefresh();
         edit();
+        MarkItemChanged(entity);
         // Tag and checklist edits may mutate lists without raising a property notification.
         RefreshColumns(ColumnFor(entity));
     }
@@ -741,6 +757,7 @@ public class MainWindowViewModel : ViewModelBase
             nameof(DailyTask.LoggedDurationForCurrentPeriod) or nameof(DailyTask.HasLoggedDurationForCurrentPeriod))
             return;
 
+        if (sender is DomainEntity item) MarkItemChanged(item);
         RefreshColumns(ColumnFor(sender));
     }
 
@@ -796,18 +813,32 @@ public class MainWindowViewModel : ViewModelBase
         {
             RemoveGold(reward.GoldCost);
 
-            await SaveDataAsync();
+            await SaveEditsAsync();
 
             await LogRewardClaimedAsync(reward, reward.GoldCost);
         }
     }
 
-    public async Task SaveDataAsync()
+    // Check every section at lifecycle boundaries, including mutable nested data that has no event.
+    public Task SaveDataAsync() => QueueSaveAsync(SaveSection.All);
+
+    internal Task SaveEditsAsync() => QueueSaveAsync(SaveSection.Metadata);
+
+    internal Task SaveItemEditsAsync(DomainEntity item)
     {
-        // The local store uses one temporary file per profile file.
+        // An edit form can change a checklist item in-place without replacing the parent task.
+        MarkItemChanged(item);
+        return SaveEditsAsync();
+    }
+
+    private async Task QueueSaveAsync(SaveSection requested)
+    {
+        Interlocked.Or(ref _queuedSections, (int)requested | Interlocked.Exchange(ref _dirtySections, 0));
         await _saveGate.WaitAsync();
+        var sections = (SaveSection)Interlocked.Exchange(ref _queuedSections, 0);
         try
         {
+            if (sections == 0) return;
             User.HabitsSortMode = HabitsSortMode;
             User.DailiesSortMode = DailiesSortMode;
             User.TodosSortMode = TodosSortMode;
@@ -817,9 +848,15 @@ public class MainWindowViewModel : ViewModelBase
             await _storageService.SaveUserProfileAsync(User);
             await _storageService.SaveTagsAsync(AvailableTags.Select(t => t.Tag).ToList());
 
-            var allTasks = _allHabits.Cast<TaskBase>().Concat(_allDailies).Concat(_allTodos).ToList();
-            await _storageService.SaveTasksAsync(allTasks);
-            await _storageService.SaveRewardsAsync(_allRewards);
+            if ((sections & SaveSection.Tasks) != 0)
+                await _storageService.SaveTasksAsync(_allHabits.Cast<TaskBase>().Concat(_allDailies).Concat(_allTodos));
+            if ((sections & SaveSection.Rewards) != 0)
+                await _storageService.SaveRewardsAsync(_allRewards);
+        }
+        catch
+        {
+            Interlocked.Or(ref _queuedSections, (int)sections);
+            throw;
         }
         finally
         {
@@ -1044,7 +1081,7 @@ public class MainWindowViewModel : ViewModelBase
                 var todo = _allTodos.FirstOrDefault(t => t.Id == taskId);
                 if (todo == null) return false;
 
-                todo.LastCompletedDate = null;
+                ApplyItemEdit(todo, () => todo.LastCompletedDate = null);
                 break;
             }
             case LogType.RewardClaimed:
@@ -1093,7 +1130,7 @@ public class MainWindowViewModel : ViewModelBase
         await _storageService.DeleteLogEntryAsync(entry.Id);
         if (entry.Type == LogType.ActivityDuration && _allDailies.Find(d => d.Id == entry.TaskId) is { } loggedDaily)
             await RefreshDailyLoggedDurationAsync(loggedDaily);
-        await SaveDataAsync();
+        await SaveEditsAsync();
         return true;
     }
 
@@ -1121,16 +1158,16 @@ public class MainWindowViewModel : ViewModelBase
     {
         foreach (var task in _allHabits.Concat<DomainEntity>(_allDailies).Concat(_allTodos))
         {
-            task.Tags.RemoveAll(t => t.Id == tagId);
+            if (task.Tags.RemoveAll(t => t.Id == tagId) > 0) MarkItemChanged(task);
         }
 
         foreach (var reward in _allRewards)
         {
-            reward.Tags.RemoveAll(t => t.Id == tagId);
+            if (reward.Tags.RemoveAll(t => t.Id == tagId) > 0) MarkItemChanged(reward);
         }
 
         RefreshFilter();
-        await SaveDataAsync();
+        await SaveEditsAsync();
     }
 
     private void AvailableTags_CollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
@@ -1297,7 +1334,7 @@ public class MainWindowViewModel : ViewModelBase
         ApplyItemEdit(daily, () => daily.Complete());
         var rewardAmount = daily.GetGoldRewardWithBonus();
         AddGold(rewardAmount);
-        _ = SaveDataAsync();
+        _ = SaveEditsAsync();
         await LogDailyCompletedAsync(daily, rewardAmount);
 
         NotificationService.Show(

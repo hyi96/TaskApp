@@ -36,10 +36,12 @@ All files are stored in the active user's data directory (`Users/{userId}/`).
 
 ### Write Safety
 
-All JSON writes use an atomic three-step process:
+Desktop edits queue changed task or reward sections. Profile switches, uploads and normal shutdown check every section, including nested checklist edits. The store compares each serialized section with its last known on-disk fingerprint and file metadata. An unchanged primary is not rewritten; an existing backup is not rotated.
 
-1. If the target file exists, copy it to `{file}.bak` (backup rotation).
-2. Write new content to `{file}.tmp`.
+Changed JSON files are written as follows:
+
+1. Write new content to `{file}.tmp`.
+2. If the primary exists and was not found corrupt on load, copy it to `{file}.bak`.
 3. Rename `{file}.tmp` → `{file}` (atomic on most filesystems).
 
 If a crash occurs mid-write, the `.bak` file holds the last known-good state.
@@ -68,11 +70,14 @@ On read, if the primary file is missing or corrupted (empty, null-byte filled), 
 | `FindPreviousLogEntryAsync(...)` | Finds the most recent log of a given type for a task/reward |
 | `DeleteLogEntryAsync(Guid)` | Deletes a log entry by ID |
 | `GetActivityDurationForTaskSinceAsync(Guid, DateTimeOffset)` | Sums logged activity duration for a task since a timestamp |
+| `GetActivityDurationsSinceAsync(...)` | Batches daily totals with a separate period start per task; counts only the part of each session inside its period |
 | `MergeActivityLogEntriesAsync(string, Guid?, Guid?)` | Reassigns orphaned log entries matching a title to a task/reward |
 | `SaveAllSync(...)` | Synchronous save of all data (used during emergency shutdown) |
 | `RefreshDataDirectory()` | Updates the data directory after a user switch |
 
 ### SQLite Schema
+
+Timestamp and task-duration indexes support recent-log and daily-total queries. The desktop timer caches recorded totals by task, period and activity-history version; live stopwatch time is calculated separately.
 
 The `LogEntries` table is created on first use with `CREATE TABLE IF NOT EXISTS`. Columns are added via `ALTER TABLE` as the schema evolves (`EnsureColumnsExistAsync`). Table initialization is cached per database path — `EnsureLogsTableAsync` only runs the schema check once per session (or until `RefreshDataDirectory()` is called).
 

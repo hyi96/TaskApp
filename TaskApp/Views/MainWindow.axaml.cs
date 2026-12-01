@@ -117,7 +117,7 @@ public partial class MainWindow : Window
                 };
                 await taskWindow.ShowDialog(this);
 
-                await mainVm.SaveDataAsync();
+                await mainVm.SaveItemEditsAsync(item);
                 if (item is DailyTask editedDaily)
                     await mainVm.RefreshDailyLoggedDurationAsync(editedDaily);
             }
@@ -203,7 +203,7 @@ public partial class MainWindow : Window
         {
             mainVm.ApplyItemEdit(habit, habit.Increment);
             mainVm.AddGold(habit.GoldReward);
-            _ = mainVm.SaveDataAsync();
+            _ = mainVm.SaveEditsAsync();
 
             await mainVm.LogHabitIncrementAsync(habit, habit.GoldReward);
         }
@@ -228,7 +228,7 @@ public partial class MainWindow : Window
 
             mainVm.AddGold(rewardAmount);
             
-            _ = mainVm.SaveDataAsync();
+            _ = mainVm.SaveEditsAsync();
 
             switch (task)
             {
@@ -311,7 +311,7 @@ public partial class MainWindow : Window
         if (sender is MenuItem menuItem && menuItem.DataContext is DomainEntity entity && DataContext is MainWindowViewModel mainVm)
         {
             entity.SetHidden(!entity.IsHidden);
-            _ = mainVm.SaveDataAsync();
+            _ = mainVm.SaveEditsAsync();
         }
     }
 
