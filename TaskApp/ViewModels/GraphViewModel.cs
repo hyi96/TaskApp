@@ -27,6 +27,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
     private string _searchQuery = string.Empty;
     private SearchResultOption? _selectedSearchResult;
     private bool _isLoaded;
+    private bool _changingTarget;
     private bool _disposed;
     private bool _suppressSearchUpdate;
     private bool _canMerge;
@@ -70,8 +71,13 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         {
             if (SetProperty(ref _selectedTargetType, value))
             {
-                UpdateTargetValues();
-                UpdateTargetInstances();
+                _changingTarget = true;
+                try
+                {
+                    UpdateTargetValues();
+                    UpdateTargetInstances();
+                }
+                finally { _changingTarget = false; }
                 RefreshPlotData();
             }
         }
@@ -143,8 +149,8 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
             await TaskHistoryMerged(id);
 
         // Reload only log entries (that's what changed) — keep current selection intact
-        _logEntries.Clear();
-        _logEntries.AddRange(await _storageService.LoadAllLogEntriesAsync());
+        await LoadLogEntriesAsync();
+        RefreshPlotData();
 
         _mergeTarget = null;
         _mergeActivityTitle = null;
@@ -162,6 +168,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
 
     public async Task LoadAsync()
     {
+        _isLoaded = false;
         _tasks.Clear();
         _tasks.AddRange(await _storageService.LoadTasksAsync());
         _rewards.Clear();
@@ -179,20 +186,35 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
             _rewardLookup[reward.Id] = reward;
         }
 
-        _logEntries.Clear();
-        _logEntries.AddRange(await _storageService.LoadAllLogEntriesAsync());
-
-        _isLoaded = true;
+        await LoadLogEntriesAsync();
 
         if (SelectedTargetType == null)
         {
             SelectedTargetType = TargetTypes.FirstOrDefault();
         }
 
-        UpdateTargetValues();
-        UpdateTargetInstances();
+        else
+        {
+            UpdateTargetValues();
+            UpdateTargetInstances();
+        }
         UpdateSearchResults();
+        _isLoaded = true;
         RefreshPlotData();
+    }
+
+    private async Task LoadLogEntriesAsync()
+    {
+        var entries = await _storageService.LoadAllLogEntriesAsync();
+        _logEntries.Clear();
+        // SQLite orders timestamp text. Imported offsets can put instants out of order.
+        for (int i = 1; i < entries.Count; i++)
+        {
+            if (entries[i].Timestamp >= entries[i - 1].Timestamp) continue;
+            _logEntries.AddRange(entries.OrderBy(entry => entry.Timestamp));
+            return;
+        }
+        _logEntries.AddRange(entries);
     }
 
     public void SetResolution(TimeResolution resolution)
@@ -362,7 +384,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
 
     private void RefreshPlotData()
     {
-        if (!_isLoaded || SelectedTargetType == null || SelectedTargetValue == null || SelectedTargetInstance == null)
+        if (!_isLoaded || _changingTarget || SelectedTargetType == null || SelectedTargetValue == null || SelectedTargetInstance == null)
         {
             return;
         }
@@ -419,7 +441,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
             }
             else
             {
-                var latestEntry = bucketEntries.OrderBy(entry => entry.Timestamp).LastOrDefault();
+                var latestEntry = bucketEntries.LastOrDefault();
                 if (latestEntry != null)
                 {
                     lastUserGold = latestEntry.UserGold;
@@ -435,8 +457,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         for (var i = 0; i < buckets.Count; i++)
         {
             var bucketEntries = GetEntriesForBucket(buckets[i])
-                .Where(entry => entry.TaskId == instance.EntityId)
-                .ToList();
+                .Where(entry => entry.TaskId == instance.EntityId);
 
             values[i] = valueOption.Value == TargetValueKey.CountDelta
                 ? bucketEntries.Where(entry => entry.Type == LogType.HabitIncremented).Sum(entry => entry.CountDelta ?? 0)
@@ -449,8 +470,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         for (var i = 0; i < buckets.Count; i++)
         {
             var bucketEntries = GetEntriesForBucket(buckets[i])
-                .Where(entry => entry.TaskId == instance.EntityId)
-                .ToList();
+                .Where(entry => entry.TaskId == instance.EntityId);
 
             values[i] = valueOption.Value == TargetValueKey.Completions
                 ? bucketEntries.Count(entry => entry.Type == LogType.DailyCompleted)
@@ -502,8 +522,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         for (var i = 0; i < buckets.Count; i++)
         {
             var bucketEntries = GetEntriesForBucket(buckets[i])
-                .Where(entry => entry.RewardId == instance.EntityId)
-                .ToList();
+                .Where(entry => entry.RewardId == instance.EntityId);
 
             values[i] = valueOption.Value == TargetValueKey.Claims
                 ? bucketEntries.Count(entry => entry.Type == LogType.RewardClaimed)
@@ -516,8 +535,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         for (var i = 0; i < buckets.Count; i++)
         {
             var bucketEntries = GetEntriesForBucket(buckets[i])
-                .Where(entry => entry.Type == LogType.ActivityDuration && string.Equals(entry.TitleSnapshot, instance.ActivityTitle, StringComparison.OrdinalIgnoreCase))
-                .ToList();
+                .Where(entry => entry.Type == LogType.ActivityDuration && string.Equals(entry.TitleSnapshot, instance.ActivityTitle, StringComparison.OrdinalIgnoreCase));
 
             values[i] = bucketEntries.Sum(entry => entry.Duration?.TotalMinutes ?? 0);
         }
@@ -525,7 +543,16 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
 
     private IEnumerable<LogEntry> GetEntriesForBucket(TimeBucket bucket)
     {
-        return _logEntries.Where(entry => entry.Timestamp >= bucket.Start && entry.Timestamp < bucket.End);
+        // Seek to the first instant in this half-open range; visible entries are visited once.
+        int low = 0, high = _logEntries.Count;
+        while (low < high)
+        {
+            int mid = low + (high - low) / 2;
+            if (_logEntries[mid].Timestamp < bucket.Start) low = mid + 1;
+            else high = mid;
+        }
+        for (int i = low; i < _logEntries.Count && _logEntries[i].Timestamp < bucket.End; i++)
+            yield return _logEntries[i];
     }
 
     private int? GetBucketIndexForDate(List<TimeBucket> buckets, DateTime date)

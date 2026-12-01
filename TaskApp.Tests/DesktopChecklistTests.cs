@@ -205,6 +205,28 @@ public sealed class DesktopChecklistTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task GraphRespectsLocalBucketBoundariesAndCarriesForwardLatestBalance()
+    {
+        var (_, store, _) = CreateDesktop();
+        var boundary = new DateTimeOffset(DateTime.Today.AddDays(-2));
+        foreach (var (instant, gold) in new[] {
+            (boundary.AddDays(-30), 100), (boundary.AddTicks(-1), 3),
+            (boundary.ToOffset(TimeSpan.FromHours(12)), 7),
+            (boundary.AddMinutes(1).ToOffset(TimeSpan.FromHours(-8)), 11) })
+        {
+            await store.AddLogEntryAsync(new LogEntry { Id = Guid.NewGuid(), Timestamp = instant, UserGold = gold, GoldDelta = gold });
+        }
+        using var graph = new GraphViewModel(store);
+        var plots = new List<PlotData>();
+        graph.PlotDataUpdated += plots.Add;
+        await graph.LoadAsync();
+        Assert.Equal(new double[] { 3, 18, 0, 0 }, Assert.Single(plots).Values.TakeLast(4));
+        graph.SelectedTargetValue = graph.TargetValues.Single(v => v.Value == TargetValueKey.UserGold);
+        Assert.True(double.IsNaN(plots[^1].Values[0]));
+        Assert.Equal(new double[] { 3, 11, 11, 11 }, plots[^1].Values.TakeLast(4));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dataDirectory, recursive: true); } catch { }
