@@ -1,5 +1,8 @@
 using System.Globalization;
 using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Styling;
@@ -9,6 +12,7 @@ using TaskApp.Models.Rewards;
 using TaskApp.Models.Tasks;
 using TaskApp.Services;
 using TaskApp.ViewModels;
+using TaskApp.Views;
 
 namespace TaskApp.Tests;
 
@@ -225,6 +229,56 @@ public sealed class DesktopChecklistTests : IDisposable
         graph.SelectedTargetValue = graph.TargetValues.Single(v => v.Value == TargetValueKey.UserGold);
         Assert.True(double.IsNaN(plots[^1].Values[0]));
         Assert.Equal(new double[] { 3, 11, 11, 11 }, plots[^1].Values.TakeLast(4));
+    }
+
+    [AvaloniaFact]
+    public void LargeBoardOnlyRealizesVisibleRowsAndScrollsToLastTodo()
+    {
+        var (vm, _, _) = CreateDesktop();
+        for (int i = 0; i < 300; i++)
+        {
+            var todo = new TodoTask();
+            todo.UpdateTitle($"Task {i}");
+            vm.Todos.Add(todo);
+        }
+        var window = new MainWindow { DataContext = vm };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            var list = window.GetVisualDescendants().OfType<ItemsControl>().Single(c => c.ItemsSource == vm.Todos);
+            Assert.InRange(list.GetRealizedContainers().Count(), 1, 80);
+            var scroll = list.GetVisualDescendants().OfType<ScrollViewer>().First();
+            scroll.ScrollToEnd();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            Assert.Contains(list.GetRealizedContainers(), c => c.DataContext == vm.Todos[^1]);
+            Assert.InRange(list.GetRealizedContainers().Count(), 1, 80);
+        }
+        finally { window.Close(); }
+    }
+
+    [Fact]
+    public void MultiPropertyEditPublishesOnlyTheFinalColumnState()
+    {
+        var (vm, _, _) = CreateDesktop();
+        vm.NewTodoTitle = "Focus";
+        vm.AddTodo();
+        var todo = Assert.Single(vm.Todos);
+        int changes = 0;
+        vm.Todos.CollectionChanged += (_, _) => changes++;
+        vm.ApplyItemEdit(todo, () =>
+        {
+            todo.SetHidden(true);
+            todo.UpdateTitle("New title");
+            todo.SetHidden(false);
+        });
+        Assert.Equal(0, changes);
+        Assert.Same(todo, Assert.Single(vm.Todos));
+        vm.ApplyItemEdit(todo, () => todo.SetHidden(true));
+        Assert.Empty(vm.Todos);
+        Assert.Equal(1, changes);
     }
 
     public void Dispose()

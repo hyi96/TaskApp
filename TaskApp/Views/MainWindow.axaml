@@ -32,6 +32,20 @@ Background="{DynamicResource AppBackgroundBrush}">
     <conv:HiddenToggleLabelConverter x:Key="HiddenToggleLabelConverter" />
     <conv:DueDateDisplayConverter x:Key="DueDateDisplayConverter" />
 </Window.Resources>
+<Window.Styles>
+    <Style Selector="ItemsControl.board-list">
+        <Setter Property="ItemsPanel">
+            <ItemsPanelTemplate><VirtualizingStackPanel/></ItemsPanelTemplate>
+        </Setter>
+        <Setter Property="Template">
+            <ControlTemplate>
+                <ScrollViewer HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}"/>
+                </ScrollViewer>
+            </ControlTemplate>
+        </Setter>
+    </Style>
+</Window.Styles>
 <Grid RowDefinitions="Auto,*,Auto" Margin="16">
 <!-- Header Row -->
 <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto,Auto" Margin="0,0,0,12">
@@ -142,8 +156,7 @@ Background="{DynamicResource AppBackgroundBrush}">
                              Text="{Binding NewHabitTitle}"
                              KeyDown="AddHabit_KeyDown"
                              Margin="0,0,0,12"/>
-                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                        <ItemsControl ItemsSource="{Binding Habits}">
+                        <ItemsControl Classes="board-list" Grid.Row="2" ItemsSource="{Binding Habits}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="tasks:HabitTask">
                                     <Grid ColumnDefinitions="*, Auto" Margin="0,2">
@@ -177,7 +190,6 @@ Background="{DynamicResource AppBackgroundBrush}">
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
-                    </ScrollViewer>
                 </Grid>
             </Border>
 
@@ -250,8 +262,7 @@ Background="{DynamicResource AppBackgroundBrush}">
                              Text="{Binding NewDailyTitle}"
                              KeyDown="AddDaily_KeyDown"
                              Margin="0,0,0,12"/>
-                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                        <ItemsControl ItemsSource="{Binding Dailies}">
+                        <ItemsControl Classes="board-list" Grid.Row="2" ItemsSource="{Binding Dailies}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="tasks:DailyTask">
                                     <Grid ColumnDefinitions="*, Auto" Margin="0,2">
@@ -300,7 +311,6 @@ Background="{DynamicResource AppBackgroundBrush}">
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
-                    </ScrollViewer>
                 </Grid>
             </Border>
 
@@ -373,8 +383,7 @@ Background="{DynamicResource AppBackgroundBrush}">
                              Text="{Binding NewTodoTitle}"
                              KeyDown="AddTodo_KeyDown"
                              Margin="0,0,0,12"/>
-                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                        <ItemsControl ItemsSource="{Binding Todos}">
+                        <ItemsControl Classes="board-list" Grid.Row="2" ItemsSource="{Binding Todos}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="tasks:TodoTask">
                                     <Grid ColumnDefinitions="*, Auto" Margin="0,2">
@@ -424,7 +433,6 @@ Background="{DynamicResource AppBackgroundBrush}">
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
-                    </ScrollViewer>
                 </Grid>
             </Border>
 
@@ -497,8 +505,7 @@ Background="{DynamicResource AppBackgroundBrush}">
                              Text="{Binding NewRewardTitle}"
                              KeyDown="AddReward_KeyDown"
                              Margin="0,0,0,12"/>
-                    <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                        <ItemsControl ItemsSource="{Binding Rewards}">
+                        <ItemsControl Classes="board-list" Grid.Row="2" ItemsSource="{Binding Rewards}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="rewards:Reward">
                                     <Grid ColumnDefinitions="*, Auto" Margin="0,2">
@@ -532,7 +539,6 @@ Background="{DynamicResource AppBackgroundBrush}">
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
-                    </ScrollViewer>
                 </Grid>
             </Border>
         </Grid>

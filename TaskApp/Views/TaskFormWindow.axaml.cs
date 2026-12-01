@@ -9,6 +9,7 @@ namespace TaskApp.Views;
 
 public partial class TaskFormWindow : Window
 {
+    internal Action? ApplyChanges { get; init; }
     public TaskFormWindow()
     {
         InitializeComponent();
@@ -28,7 +29,8 @@ public partial class TaskFormWindow : Window
     {
         if (DataContext is TaskFormViewModel vm)
         {
-            vm.SaveTask();
+            if (ApplyChanges != null) ApplyChanges();
+            else vm.SaveTask();
         }
         Close();
     }

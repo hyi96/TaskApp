@@ -16,6 +16,11 @@ namespace TaskApp.ViewModels;
 
 public class MainWindowViewModel : ViewModelBase
 {
+    [Flags]
+    private enum Column { None = 0, Habits = 1, Dailies = 2, Todos = 4, Rewards = 8, All = 15 }
+    private int _refreshDepth;
+    private Column _pendingRefresh;
+
     private const string SortNameAsc = "Name (A-Z)";
     private const string SortNameDesc = "Name (Z-A)";
     private const string SortCreatedNew = "Created time (new to old)";
@@ -189,7 +194,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _habitsFilter, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Habits);
             }
         }
     }
@@ -201,7 +206,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _habitsSortMode, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Habits);
             }
         }
     }
@@ -213,7 +218,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _dailiesSortMode, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Dailies);
             }
         }
     }
@@ -225,7 +230,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _todosSortMode, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Todos);
             }
         }
     }
@@ -237,7 +242,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _rewardsSortMode, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Rewards);
             }
         }
     }
@@ -249,7 +254,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _dailiesFilter, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Dailies);
             }
         }
     }
@@ -261,7 +266,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _todosFilter, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Todos);
             }
         }
     }
@@ -273,7 +278,7 @@ public class MainWindowViewModel : ViewModelBase
         {
             if (SetProperty(ref _rewardsFilter, value))
             {
-                RefreshFilter();
+                RefreshColumns(Column.Rewards);
             }
         }
     }
@@ -343,7 +348,7 @@ public class MainWindowViewModel : ViewModelBase
 
         habit.PropertyChanged += OnItemPropertyChanged;
         _allHabits.Add(habit);
-        RefreshFilter();
+        RefreshColumns(Column.Habits);
 
         NewHabitTitle = string.Empty;
     }
@@ -356,7 +361,7 @@ public class MainWindowViewModel : ViewModelBase
 
         daily.PropertyChanged += OnItemPropertyChanged;
         _allDailies.Add(daily);
-        RefreshFilter();
+        RefreshColumns(Column.Dailies);
 
         NewDailyTitle = string.Empty;
     }
@@ -369,7 +374,7 @@ public class MainWindowViewModel : ViewModelBase
 
         todo.PropertyChanged += OnItemPropertyChanged;
         _allTodos.Add(todo);
-        RefreshFilter();
+        RefreshColumns(Column.Todos);
 
         NewTodoTitle = string.Empty;
     }
@@ -380,7 +385,7 @@ public class MainWindowViewModel : ViewModelBase
         var reward = new Reward(NewRewardTitle);
         reward.PropertyChanged += OnItemPropertyChanged;
         _allRewards.Add(reward);
-        RefreshFilter();
+        RefreshColumns(Column.Rewards);
         NewRewardTitle = string.Empty;
     }
 
@@ -415,6 +420,7 @@ public class MainWindowViewModel : ViewModelBase
 
     public async Task LoadDataAsync()
     {
+        using var batch = DeferColumnRefresh();
         _dailyTotals.Clear();
         User = await _storageService.LoadUserProfileAsync();
 
@@ -467,8 +473,6 @@ public class MainWindowViewModel : ViewModelBase
             }
         }
 
-        RefreshFilter();
-
         var rewards = await _storageService.LoadRewardsAsync();
         foreach (var r in _allRewards)
             r.PropertyChanged -= OnItemPropertyChanged;
@@ -481,16 +485,58 @@ public class MainWindowViewModel : ViewModelBase
         RefreshFilter();
     }
 
-    public void RefreshFilter()
+    public void RefreshFilter() => RefreshColumns(Column.All);
+
+    internal IDisposable DeferColumnRefresh()
     {
+        _refreshDepth++;
+        return new RefreshScope(this);
+    }
+
+    private sealed class RefreshScope(MainWindowViewModel owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (--owner._refreshDepth != 0) return;
+            var pending = owner._pendingRefresh;
+            owner._pendingRefresh = Column.None;
+            if (pending != Column.None) owner.RefreshColumns(pending);
+        }
+    }
+
+    internal void ApplyItemEdit(DomainEntity entity, Action edit)
+    {
+        using var batch = DeferColumnRefresh();
+        edit();
+        // Tag and checklist edits may mutate lists without raising a property notification.
+        RefreshColumns(ColumnFor(entity));
+    }
+
+    private static Column ColumnFor(object? item) => item switch
+    {
+        HabitTask => Column.Habits, DailyTask => Column.Dailies,
+        TodoTask => Column.Todos, Reward => Column.Rewards, _ => Column.None
+    };
+
+    private void RefreshColumns(Column columns)
+    {
+        if (_refreshDepth != 0)
+        {
+            _pendingRefresh |= columns;
+            return;
+        }
         var selectedTagIds = AvailableTags.Where(t => t.IsSelected).Select(t => t.Tag.Id).ToHashSet();
         var searchQuery = SearchQuery ?? string.Empty;
         var hasSearchQuery = !string.IsNullOrWhiteSpace(searchQuery);
 
-        FilterCollection(_allHabits, Habits, selectedTagIds, searchQuery, hasSearchQuery, HabitsFilter, null, items => SortHabits(items, HabitsSortMode));
-        FilterDailies(_allDailies, Dailies, selectedTagIds, searchQuery, hasSearchQuery, DailiesFilter, DailiesSortMode);
-        FilterTodos(_allTodos, Todos, selectedTagIds, searchQuery, hasSearchQuery, TodosFilter, TodosSortMode);
-        FilterRewards(_allRewards, Rewards, selectedTagIds, searchQuery, hasSearchQuery, RewardsFilter, RewardsSortMode);
+        if ((columns & Column.Habits) != 0)
+            FilterCollection(_allHabits, Habits, selectedTagIds, searchQuery, hasSearchQuery, HabitsFilter, null, items => SortHabits(items, HabitsSortMode));
+        if ((columns & Column.Dailies) != 0)
+            FilterDailies(_allDailies, Dailies, selectedTagIds, searchQuery, hasSearchQuery, DailiesFilter, DailiesSortMode);
+        if ((columns & Column.Todos) != 0)
+            FilterTodos(_allTodos, Todos, selectedTagIds, searchQuery, hasSearchQuery, TodosFilter, TodosSortMode);
+        if ((columns & Column.Rewards) != 0)
+            FilterRewards(_allRewards, Rewards, selectedTagIds, searchQuery, hasSearchQuery, RewardsFilter, RewardsSortMode);
     }
 
     private void FilterCollection<T>(
@@ -695,7 +741,7 @@ public class MainWindowViewModel : ViewModelBase
             nameof(DailyTask.LoggedDurationForCurrentPeriod) or nameof(DailyTask.HasLoggedDurationForCurrentPeriod))
             return;
 
-        RefreshFilter();
+        RefreshColumns(ColumnFor(sender));
     }
 
     private void UnsubscribeAllItems()
@@ -715,7 +761,12 @@ public class MainWindowViewModel : ViewModelBase
         for (var i = 0; i < filtered.Count; i++)
         {
             var item = filtered[i];
-            if (i < target.Count && ReferenceEquals(target[i], item))
+            if (i == target.Count)
+            {
+                target.Add(item);
+                continue;
+            }
+            if (ReferenceEquals(target[i], item))
             {
                 continue;
             }
@@ -739,7 +790,9 @@ public class MainWindowViewModel : ViewModelBase
 
     public async Task ClaimRewardAsync(Reward reward)
     {
-        if (reward.TryClaim(User.Gold))
+        bool claimed;
+        using (DeferColumnRefresh()) claimed = reward.TryClaim(User.Gold);
+        if (claimed)
         {
             RemoveGold(reward.GoldCost);
 
@@ -932,6 +985,7 @@ public class MainWindowViewModel : ViewModelBase
 
     public async Task<bool> UndoLogEntryAsync(LogEntry entry)
     {
+        using var batch = DeferColumnRefresh();
         switch (entry.Type)
         {
             case LogType.HabitIncremented:
@@ -1039,7 +1093,6 @@ public class MainWindowViewModel : ViewModelBase
         await _storageService.DeleteLogEntryAsync(entry.Id);
         if (entry.Type == LogType.ActivityDuration && _allDailies.Find(d => d.Id == entry.TaskId) is { } loggedDaily)
             await RefreshDailyLoggedDurationAsync(loggedDaily);
-        RefreshFilter();
         await SaveDataAsync();
         return true;
     }
@@ -1103,6 +1156,7 @@ public class MainWindowViewModel : ViewModelBase
 
     public void RefreshTasksForNewDay()
     {
+        using var batch = DeferColumnRefresh();
         foreach (var daily in _allDailies)
         {
             daily.RefreshForCurrentPeriod();
@@ -1114,7 +1168,7 @@ public class MainWindowViewModel : ViewModelBase
             habit.RefreshForCurrentPeriod();
         }
 
-        RefreshFilter();
+        RefreshColumns(Column.Dailies | Column.Habits);
     }
 
     /// <summary>
@@ -1123,6 +1177,7 @@ public class MainWindowViewModel : ViewModelBase
     /// </summary>
     public void ProtectAllStreaks()
     {
+        using var batch = DeferColumnRefresh();
         foreach (var daily in _allDailies)
         {
             if (daily.CurrentStreak > 0)
@@ -1239,10 +1294,9 @@ public class MainWindowViewModel : ViewModelBase
         if (daily == null || daily.IsCompleteForCurrentPeriod)
             return;
 
-        daily.Complete();
+        ApplyItemEdit(daily, () => daily.Complete());
         var rewardAmount = daily.GetGoldRewardWithBonus();
         AddGold(rewardAmount);
-        RefreshFilter();
         _ = SaveDataAsync();
         await LogDailyCompletedAsync(daily, rewardAmount);
 

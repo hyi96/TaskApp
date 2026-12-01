@@ -73,7 +73,7 @@ public partial class MainWindow : Window
 
     public async void EditTask_Click(object? sender, RoutedEventArgs e)
     {
-        if (sender is Control control && control.DataContext is object item && DataContext is MainWindowViewModel mainVm)
+        if (sender is Control control && control.DataContext is DomainEntity item && DataContext is MainWindowViewModel mainVm)
         {
             TaskFormViewModel? vm = null;
             var tags = mainVm.AvailableTags;
@@ -112,7 +112,8 @@ public partial class MainWindow : Window
 
                 var taskWindow = new TaskFormWindow
                 {
-                    DataContext = vm
+                    DataContext = vm,
+                    ApplyChanges = () => mainVm.ApplyItemEdit(item, vm.SaveTask)
                 };
                 await taskWindow.ShowDialog(this);
 
@@ -200,7 +201,7 @@ public partial class MainWindow : Window
     {
         if (sender is Control control && control.DataContext is HabitTask habit && DataContext is MainWindowViewModel mainVm)
         {
-            habit.Increment();
+            mainVm.ApplyItemEdit(habit, habit.Increment);
             mainVm.AddGold(habit.GoldReward);
             _ = mainVm.SaveDataAsync();
 
@@ -217,7 +218,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            task.Complete();
+            mainVm.ApplyItemEdit(task, () => task.Complete());
 
             double rewardAmount = task.GoldReward;
             if (task is DailyTask completedDaily)
@@ -227,9 +228,6 @@ public partial class MainWindow : Window
 
             mainVm.AddGold(rewardAmount);
             
-            // Refresh filters to update the display immediately
-            mainVm.RefreshFilter();
-              
             _ = mainVm.SaveDataAsync();
 
             switch (task)
@@ -313,7 +311,6 @@ public partial class MainWindow : Window
         if (sender is MenuItem menuItem && menuItem.DataContext is DomainEntity entity && DataContext is MainWindowViewModel mainVm)
         {
             entity.SetHidden(!entity.IsHidden);
-            mainVm.RefreshFilter();
             _ = mainVm.SaveDataAsync();
         }
     }
