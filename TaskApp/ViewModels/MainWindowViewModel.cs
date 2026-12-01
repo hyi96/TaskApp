@@ -36,6 +36,7 @@ public class MainWindowViewModel : ViewModelBase
     private readonly ITaskAppDataStore _storageService;
     private readonly ILocalUserCatalog _userService;
     private readonly SemaphoreSlim _saveGate = new(1);
+    private readonly Dictionary<Guid, (DateOnly Start, long Version, TimeSpan Duration)> _dailyTotals = new();
 
     private UserProfile _user = new();
     private string _newHabitTitle = string.Empty;
@@ -394,6 +395,7 @@ public class MainWindowViewModel : ViewModelBase
     {
         daily.PropertyChanged -= OnItemPropertyChanged;
         _allDailies.Remove(daily);
+        _dailyTotals.Remove(daily.Id);
         Dailies.Remove(daily);
     }
 
@@ -413,6 +415,7 @@ public class MainWindowViewModel : ViewModelBase
 
     public async Task LoadDataAsync()
     {
+        _dailyTotals.Clear();
         User = await _storageService.LoadUserProfileAsync();
 
         // Restore sort preferences from user profile
@@ -1159,9 +1162,22 @@ public class MainWindowViewModel : ViewModelBase
 
     public async Task RefreshDailyLoggedDurationsAsync()
     {
-        foreach (var daily in _allDailies.ToArray())
-            await RefreshDailyLoggedDurationAsync(daily);
+        var periods = _allDailies.ToDictionary(d => d, d => d.GetCurrentPeriodStart());
+        var version = _storageService.ActivityHistoryVersion;
+        var totals = await _storageService.GetActivityDurationsSinceAsync(
+            periods.ToDictionary(pair => pair.Key.Id, pair => GetLocalPeriodStartOffset(pair.Value)));
+        if (version != _storageService.ActivityHistoryVersion) return;
+        foreach (var (daily, start) in periods)
+        {
+            if (start != daily.GetCurrentPeriodStart()) continue;
+            _dailyTotals[daily.Id] = (start, version, totals[daily.Id]);
+            daily.LoggedDurationForCurrentPeriod = totals[daily.Id];
+        }
     }
+
+    public Task RefreshDailyLoggedDurationAsync(Guid taskId)
+        => _allDailies.Find(d => d.Id == taskId) is { } daily
+            ? RefreshDailyLoggedDurationAsync(daily) : Task.CompletedTask;
 
     public async Task RefreshDailyLoggedDurationAsync(DailyTask daily)
     {
@@ -1174,9 +1190,14 @@ public class MainWindowViewModel : ViewModelBase
             daily.LoggedDurationForCurrentPeriod = duration;
     }
 
-    private Task<TimeSpan> GetLoggedDurationAsync(DailyTask daily, DateOnly periodStart)
+    private async Task<TimeSpan> GetLoggedDurationAsync(DailyTask daily, DateOnly periodStart)
     {
-        return _storageService.GetActivityDurationForTaskSinceAsync(daily.Id, GetLocalPeriodStartOffset(periodStart));
+        var version = _storageService.ActivityHistoryVersion;
+        if (_dailyTotals.TryGetValue(daily.Id, out var cached) && cached.Start == periodStart && cached.Version == version)
+            return cached.Duration;
+        var duration = await _storageService.GetActivityDurationForTaskSinceAsync(daily.Id, GetLocalPeriodStartOffset(periodStart));
+        _dailyTotals[daily.Id] = (periodStart, version, duration);
+        return duration;
     }
 
     private async Task<TimeSpan?> GetAutocompleteRemainingTimeAsync(Guid taskId, DateTimeOffset sessionStartedAt, TimeSpan currentSessionElapsed)

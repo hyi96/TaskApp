@@ -25,6 +25,7 @@ public class StorageService : ILocalTaskAppDataStore
     private const string UserProfileFileName = "user.json";
     private const string LogsDbFileName = "logs.db";
     private string? _initializedLogsDbPath;
+    public long ActivityHistoryVersion { get; private set; }
 
     private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
 
@@ -122,6 +123,7 @@ public class StorageService : ILocalTaskAppDataStore
     {
         UpdateDataDirectory();
         _initializedLogsDbPath = null;
+        ActivityHistoryVersion++;
     }
 
     public string DataDirectory => _dataDirectory;
@@ -291,6 +293,10 @@ public class StorageService : ILocalTaskAppDataStore
     private const string InsertLogEntrySql = @"INSERT INTO LogEntries (Id, Timestamp, Type, TaskId, RewardId, GoldDelta, UserGold, CountDelta, DurationTicks, TitleSnapshot, PreviousLastCompletionPeriod)
                                 VALUES ($id, $timestamp, $type, $taskId, $rewardId, $goldDelta, $userGold, $countDelta, $durationTicks, $titleSnapshot, $prevPeriod);";
 
+    private const string CreateLogIndexes = @"CREATE INDEX IF NOT EXISTS IX_LogEntries_Timestamp ON LogEntries(Timestamp);
+        CREATE INDEX IF NOT EXISTS IX_LogEntries_TaskDuration ON LogEntries(TaskId, Type, Timestamp, DurationTicks)
+        WHERE DurationTicks IS NOT NULL;";
+
     private async Task EnsureLogsTableAsync()
     {
         var dbPath = GetLogsDbPath();
@@ -310,6 +316,8 @@ public class StorageService : ILocalTaskAppDataStore
 
         // Ensure all schema columns exist (migration for existing databases)
         await EnsureColumnsExistAsync(connection);
+        command.CommandText = CreateLogIndexes;
+        await command.ExecuteNonQueryAsync();
 
         _initializedLogsDbPath = dbPath;
     }
@@ -331,7 +339,7 @@ public class StorageService : ILocalTaskAppDataStore
                                 );";
         command.ExecuteNonQuery();
 
-        _initializedLogsDbPath = dbPath;
+        // Leave the full migration and index setup to the next asynchronous open.
     }
 
     private async Task EnsureColumnsExistAsync(SqliteConnection connection)
@@ -378,6 +386,7 @@ public class StorageService : ILocalTaskAppDataStore
         BindLogEntryParameters(command, entry);
 
         await command.ExecuteNonQueryAsync();
+        if (entry.Type == LogType.ActivityDuration) ActivityHistoryVersion++;
     }
 
     /// <summary>
@@ -396,6 +405,7 @@ public class StorageService : ILocalTaskAppDataStore
         BindLogEntryParameters(command, entry);
 
         command.ExecuteNonQuery();
+        if (entry.Type == LogType.ActivityDuration) ActivityHistoryVersion++;
     }
 
     public async Task ReplaceLogEntriesAsync(IEnumerable<LogEntry> entries)
@@ -422,6 +432,7 @@ public class StorageService : ILocalTaskAppDataStore
         }
 
         await transaction.CommitAsync();
+        ActivityHistoryVersion++;
     }
 
     public async Task DeleteLogEntryAsync(Guid entryId)
@@ -436,6 +447,7 @@ public class StorageService : ILocalTaskAppDataStore
         command.CommandText = "DELETE FROM LogEntries WHERE Id = $id;";
         command.Parameters.AddWithValue("$id", entryId.ToString());
         await command.ExecuteNonQueryAsync();
+        ActivityHistoryVersion++;
     }
 
     /// <summary>
@@ -460,7 +472,9 @@ public class StorageService : ILocalTaskAppDataStore
         command.Parameters.AddWithValue("$rewardId", (object?)targetRewardId?.ToString() ?? DBNull.Value);
         command.Parameters.AddWithValue("$title", activityTitle);
 
-        return await command.ExecuteNonQueryAsync();
+        var changed = await command.ExecuteNonQueryAsync();
+        if (changed != 0) ActivityHistoryVersion++;
+        return changed;
     }
 
     /// <summary>
@@ -549,43 +563,38 @@ public class StorageService : ILocalTaskAppDataStore
 
     public async Task<TimeSpan> GetActivityDurationForTaskSinceAsync(Guid taskId, DateTimeOffset since)
     {
+        var totals = await GetActivityDurationsSinceAsync(new Dictionary<Guid, DateTimeOffset> { [taskId] = since });
+        return totals[taskId];
+    }
+
+    public async Task<Dictionary<Guid, TimeSpan>> GetActivityDurationsSinceAsync(IReadOnlyDictionary<Guid, DateTimeOffset> starts)
+    {
+        var totals = starts.Keys.ToDictionary(id => id, _ => TimeSpan.Zero);
+        if (starts.Count == 0) return totals;
         await EnsureLogsTableAsync();
 
         var dbPath = GetLogsDbPath();
         await using var connection = new SqliteConnection($"Data Source={dbPath}");
         await connection.OpenAsync();
 
-        var command = connection.CreateCommand();
-        command.CommandText = @"SELECT Timestamp, DurationTicks
-                                FROM LogEntries
-                                WHERE TaskId = $taskId
-                                  AND Type = $type
-                                  AND DurationTicks IS NOT NULL;";
-        command.Parameters.AddWithValue("$taskId", taskId.ToString());
-        command.Parameters.AddWithValue("$type", (int)LogType.ActivityDuration);
-
-        long ticks = 0;
-        await using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
+        // Bound the number of SQL parameters even for very large imported profiles.
+        foreach (var ids in starts.Keys.Chunk(500))
         {
-            var endedAt = DateTimeOffset.Parse(reader.GetString(0), null, DateTimeStyles.RoundtripKind);
-            var duration = TimeSpan.FromTicks(reader.GetInt64(1));
-            var startedAt = endedAt - duration;
-
-            if (endedAt <= since)
+            using var command = connection.CreateCommand();
+            var names = ids.Select((id, i) => command.Parameters.AddWithValue($"$id{i}", id.ToString()).ParameterName).ToArray();
+            command.CommandText = $@"SELECT TaskId, Timestamp, DurationTicks FROM LogEntries
+                WHERE TaskId IN ({string.Join(",", names)}) AND Type = $type AND DurationTicks IS NOT NULL;";
+            command.Parameters.AddWithValue("$type", (int)LogType.ActivityDuration);
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
             {
-                continue;
-            }
-
-            var effectiveStart = startedAt > since ? startedAt : since;
-            var overlap = endedAt - effectiveStart;
-            if (overlap > TimeSpan.Zero)
-            {
-                ticks += overlap.Ticks;
+                var id = Guid.Parse(reader.GetString(0));
+                var end = DateTimeOffset.Parse(reader.GetString(1), null, DateTimeStyles.RoundtripKind);
+                var ticks = Math.Min(reader.GetInt64(2), (end - starts[id]).Ticks);
+                if (ticks > 0) totals[id] += TimeSpan.FromTicks(ticks);
             }
         }
-
-        return TimeSpan.FromTicks(ticks);
+        return totals;
     }
 
     private static async Task<List<LogEntry>> ReadLogEntriesAsync(SqliteCommand command)

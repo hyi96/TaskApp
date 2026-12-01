@@ -31,6 +31,8 @@ public interface ITaskAppDataStore
     Task<List<LogEntry>> LoadRecentLogEntriesAsync(int count = 50);
     Task<List<LogEntry>> LoadFilteredLogEntriesAsync(int count, DateTimeOffset from, DateTimeOffset to);
     Task<List<LogEntry>> LoadAllLogEntriesAsync();
+    long ActivityHistoryVersion { get; }
+    Task<Dictionary<Guid, TimeSpan>> GetActivityDurationsSinceAsync(IReadOnlyDictionary<Guid, DateTimeOffset> starts);
     Task<TimeSpan> GetActivityDurationForTaskSinceAsync(Guid taskId, DateTimeOffset since);
 }
 

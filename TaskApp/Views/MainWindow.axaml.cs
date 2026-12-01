@@ -31,6 +31,7 @@ public partial class MainWindow : Window
         if (DataContext is MainWindowViewModel mainVm)
         {
             var vm = new GraphViewModel(mainVm.StorageService);
+            vm.TaskHistoryMerged += mainVm.RefreshDailyLoggedDurationAsync;
             var graphWindow = new GraphWindow
             {
                 DataContext = vm

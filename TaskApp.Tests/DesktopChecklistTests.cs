@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Styling;
@@ -163,6 +164,45 @@ public sealed class DesktopChecklistTests : IDisposable
         users.LoadSync();
         var store = new StorageService(users);
         return (new MainWindowViewModel(store, users), store, users);
+    }
+
+    [Fact]
+    public async Task TimerUsesOneBatchThenNoReadsUntilHistoryChanges()
+    {
+        var (_, store, users) = CreateDesktop();
+        var daily = new DailyTask();
+        daily.SetAutocompleteTimeThreshold(TimeSpan.FromMinutes(20));
+        await store.SaveTasksAsync(new[] { daily, new DailyTask() });
+        var counted = DispatchProxy.Create<ITaskAppDataStore, CountingStore>();
+        var calls = (CountingStore)(object)counted;
+        calls.Store = store;
+        var vm = new MainWindowViewModel(counted, users);
+        await vm.LoadDataAsync();
+        var midnight = new DateTimeOffset(daily.GetCurrentPeriodStart().ToDateTime(TimeOnly.MinValue, DateTimeKind.Local));
+        var remaining = vm.CurrentActivity.GetAutocompleteRemainingTime!;
+        for (int minutes = 1; minutes <= 3; minutes++)
+            Assert.Equal(TimeSpan.FromMinutes(20 - minutes), await remaining(daily.Id, midnight.AddMinutes(-4), TimeSpan.FromMinutes(4 + minutes)));
+        Assert.Equal(1, calls.BatchReads);
+        Assert.Equal(0, calls.SingleReads);
+
+        await store.AddLogEntryAsync(new LogEntry { Id = Guid.NewGuid(), TaskId = daily.Id, Type = LogType.ActivityDuration,
+            Timestamp = midnight.AddMinutes(3).ToOffset(TimeSpan.FromHours(7)), Duration = TimeSpan.FromMinutes(5) });
+        Assert.Equal(TimeSpan.FromMinutes(16), await remaining(daily.Id, midnight, TimeSpan.FromMinutes(1)));
+        Assert.Equal(TimeSpan.FromMinutes(15), await remaining(daily.Id, midnight, TimeSpan.FromMinutes(2)));
+        Assert.Equal(1, calls.SingleReads);
+    }
+
+    public class CountingStore : DispatchProxy
+    {
+        public ITaskAppDataStore Store { get; set; } = null!;
+        public int BatchReads { get; private set; }
+        public int SingleReads { get; private set; }
+        protected override object? Invoke(MethodInfo? method, object?[]? args)
+        {
+            if (method!.Name == nameof(Store.GetActivityDurationsSinceAsync)) BatchReads++;
+            if (method.Name == nameof(Store.GetActivityDurationForTaskSinceAsync)) SingleReads++;
+            return method.Invoke(Store, args);
+        }
     }
 
     public void Dispose()

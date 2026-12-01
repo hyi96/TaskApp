@@ -138,7 +138,9 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
         Guid? taskId = _mergeTarget.TargetType != TargetType.Reward ? _mergeTarget.EntityId : null;
         Guid? rewardId = _mergeTarget.TargetType == TargetType.Reward ? _mergeTarget.EntityId : null;
 
-        await _storageService.MergeActivityLogEntriesAsync(_mergeActivityTitle, taskId, rewardId);
+        var changed = await _storageService.MergeActivityLogEntriesAsync(_mergeActivityTitle, taskId, rewardId);
+        if (changed > 0 && taskId is Guid id && TaskHistoryMerged != null)
+            await TaskHistoryMerged(id);
 
         // Reload only log entries (that's what changed) — keep current selection intact
         _logEntries.Clear();
@@ -156,6 +158,7 @@ public partial class GraphViewModel : ViewModelBase, IDisposable
     }
 
     public event Action<PlotData>? PlotDataUpdated;
+    public event Func<Guid, Task>? TaskHistoryMerged;
 
     public async Task LoadAsync()
     {
